@@ -40,6 +40,10 @@
 - 상품명·가격·순위가 빈 상품이 10% 이상
 - 마지막 수집이 24시간 넘게 없음 (`.github/workflows/health.yml`, 매일 한국 12시)
 
+오류 메일에는 다음 수집 시도 시각(한국 시간, 예: 23:50 실패면 00:10 백업 수집)이 적힙니다.
+오류를 알린 뒤에는 `data/alert_state.json`에 복구 대기 상태를 남기고, 다음에 실제로 수집을 시도한 실행이 끝나면
+**정상 복구** 또는 **아직 복구 안 됨** 메일을 한 번 더 보냅니다 (늦게 시작돼 건너뛴 실행은 판단에 쓰지 않음).
+
 메일 설정은 저장소 Settings > Secrets and variables > Actions의 Secret `MAIL_USERNAME`(보내는 Gmail), `MAIL_PASSWORD`(Gmail 앱 비밀번호), `MAIL_TO`(받는 주소, 쉼표로 구분)입니다.
 테스트 메일: Actions > 수집 상태 점검 > Run workflow.
 

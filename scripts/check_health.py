@@ -6,6 +6,9 @@
 - 핵심 값(상품명, 가격, 순위)이 비어 있는 상품이 10% 이상
 - 마지막 수집이 24시간 넘게 없음 (매일 따로 실행하는 health.yml에서 검사)
 
+오류 메일에는 다음 수집 시도(백업 포함) 시각을 적는다. 오류를 알린 뒤에는 data/alert_state.json에
+'복구 대기' 상태를 남기고, 다음에 실제로 수집을 시도한 실행이 끝나면 정상 복구됐는지 아닌지 메일을 한 번 더 보낸다.
+
 메일 설정 (GitHub 저장소 Settings > Secrets and variables > Actions 의 Secrets):
 - MAIL_USERNAME : 보내는 Gmail 주소
 - MAIL_PASSWORD : 그 Gmail의 앱 비밀번호 (16자리)
@@ -34,6 +37,9 @@ FEW_RATIO = 0.5        # 평소 상품 수의 이 비율 미만이면 '급감'
 MISSING_RATIO = 0.1    # 핵심 값이 빈 상품이 이 비율 이상이면 이상
 STALE_HOURS = 24       # 마지막 수집이 이보다 오래되면 이상
 FIELD_NAMES = {"name": "상품명이", "price": "가격이", "rank": "순위가"}
+STATE = os.path.join(DATA, "alert_state.json")   # 오류 알림 후 복구 대기 상태 (워크플로가 커밋)
+# collect.yml 예약 시각(한국 시간). 시마다 50분 정기 수집, 다음 시 10분 백업 수집
+SLOT_HOURS = (9, 16, 18, 23)
 
 
 def read_json(path, default=None):
@@ -67,6 +73,50 @@ def usual_count(cat, exclude_t):
         if len(counts) >= 8:
             break
     return statistics.median(counts) if len(counts) >= 3 else None
+
+
+def slot_of(dt):
+    """collect.py와 같은 규칙: KST 시각 -> (날짜, 슬롯 시) 또는 None. 각 슬롯은 h:40 ~ h+1:40."""
+    dt = dt.astimezone(KST)
+    for h in SLOT_HOURS:
+        start = dt.replace(hour=h, minute=40, second=0, microsecond=0)
+        if h == 23 and dt.hour == 0:
+            start -= timedelta(days=1)
+        if start <= dt < start + timedelta(hours=1):
+            return (start.strftime("%Y-%m-%d"), h)
+    return None
+
+
+def run_kind(dt):
+    """이 실행이 정기 수집인지 백업 수집인지 (슬롯 시작 후 1시간 경계를 넘으면 백업)."""
+    slot = slot_of(dt)
+    if not slot:
+        return "수집"
+    return "백업 수집" if dt.astimezone(KST).hour != slot[1] else "정기 수집"
+
+
+def next_attempt(now, saved):
+    """다음 수집 시도 (시각, '정기 수집'/'백업 수집'). 이번 실행이 저장까지 했으면 같은 슬롯의 백업은
+    '이미 저장됨'으로 건너뛰므로 다음 슬롯의 정기 수집이 다음 시도다."""
+    now = now.astimezone(KST)
+    cur = slot_of(now)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for d in range(-1, 2):   # 0시대(00:10 백업)는 전날 23시 슬롯
+        base = day + timedelta(days=d)
+        for h in SLOT_HOURS:
+            for t, kind in ((base.replace(hour=h, minute=50), "정기 수집"),
+                            (base.replace(hour=h, minute=50) + timedelta(minutes=20), "백업 수집")):
+                if t <= now:
+                    continue
+                if saved and cur and slot_of(t) == cur:
+                    continue
+                return t, kind
+    return None, None
+
+
+def fmt_time(dt, now):
+    dt = dt.astimezone(KST)
+    return f"{dt:%H:%M}" if dt.date() == now.astimezone(KST).date() else f"{dt:%m월 %d일 %H:%M}"
 
 
 def check_collect(report_path, log_path, outcome):
@@ -132,16 +182,73 @@ def send(subject, body):
     return True
 
 
-def compose(problems, title):
-    now = datetime.now(KST)
+def compose(problems, title, now=None, extra=None):
+    now = now or datetime.now(KST)
     lines = [f"{title}", f"확인 시각: {now:%Y-%m-%d %H:%M} (한국 시간)", "", "문제:"]
     lines += [f"- {p}" for p in problems]
+    if extra:
+        lines += [""] + extra
     lines += ["", f"대시보드: {DASHBOARD}"]
     if run_url():
         lines.append(f"실행 기록: {run_url()}")
     lines += ["", "카테고리 하나만 문제면 나머지 카테고리는 정상 수집되고 있습니다.",
               "같은 문제가 고쳐질 때까지 수집할 때마다 이 메일이 옵니다."]
     return "\n".join(lines)
+
+
+def next_lines(now, saved):
+    t, kind = next_attempt(now, saved)
+    if not t:
+        return []
+    return [f"다음 수집 시도: {fmt_time(t, now)} {kind} (한국 시간, 예약 실행은 몇 분 늦게 시작될 수 있음)",
+            "그 수집이 끝나면 정상 복구됐는지 결과를 메일로 한 번 더 알려드립니다."]
+
+
+def handle_collect(problems, report, now):
+    """오류 메일 + 복구 대기 상태 관리. 반환: (보낼 메일 제목, 본문) 또는 None. 상태 파일을 갱신한다."""
+    report = report or {}
+    state = read_json(STATE, {}) or {}
+    pending = state.get("pending")
+    attempted = bool(report.get("saved")) or bool(problems)   # 건너뛴 실행은 복구 판단에 쓰지 않는다
+    saved = bool(report.get("saved"))
+    cats = sorted({p[1:p.index("]")] for p in problems})
+
+    if problems:
+        new_state = {"pending": True, "since": (pending and state.get("since")) or now.isoformat(timespec="seconds"),
+                     "problems": cats, "lastFail": now.isoformat(timespec="seconds")}
+        t, kind = next_attempt(now, saved)
+        if t:
+            new_state["next"] = t.isoformat(timespec="minutes")
+        write_state(new_state)
+        if pending:
+            since = datetime.fromisoformat(state["since"])
+            title = f"{fmt_time(since, now)}에 알려드린 수집 오류 뒤 {run_kind(now)}도 실패해 아직 정상 복구되지 않았습니다."
+            return (f"[톡딜 랭킹] 아직 복구 안 됨: {', '.join(cats)}",
+                    compose(problems, title, now, next_lines(now, saved)))
+        return (f"[톡딜 랭킹] 수집 이상: {', '.join(cats)}",
+                compose(problems, "톡딜 랭킹 수집에서 이상이 발견되었습니다.", now, next_lines(now, saved)))
+
+    if pending and attempted:
+        since = datetime.fromisoformat(state["since"])
+        write_state({"pending": False, "resolved": now.isoformat(timespec="seconds"),
+                     "lastIssue": state.get("since")})
+        n = len(report.get("categories") or {})
+        lines = [f"{fmt_time(since, now)}에 알려드린 수집 오류 뒤 {run_kind(now)}에서 정상적으로 수집·저장되었습니다.",
+                 f"확인 시각: {now:%Y-%m-%d %H:%M} (한국 시간)", "",
+                 f"- 이전 문제: {', '.join(state.get('problems') or []) or '알 수 없음'}",
+                 f"- 이번 수집: 카테고리 {n}개 모두 정상" if n else "- 이번 수집: 정상",
+                 "", "따로 조치하실 것은 없습니다.", "", f"대시보드: {DASHBOARD}"]
+        if run_url():
+            lines.append(f"실행 기록: {run_url()}")
+        return "[톡딜 랭킹] 정상 복구: 수집이 다시 정상입니다", "\n".join(lines)
+    return None
+
+
+def write_state(obj):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+        f.write("\n")
 
 
 def main():
@@ -158,7 +265,18 @@ def main():
         ok = send("[톡딜 랭킹] 알림 테스트 메일", body)
         sys.exit(0 if ok else 1)
 
-    problems = check_collect(args.report, args.log, args.outcome) if args.mode == "collect" else check_stale()
+    if args.mode == "collect":
+        problems = check_collect(args.report, args.log, args.outcome)
+        if problems:
+            print("\n".join(problems))
+        mail = handle_collect(problems, read_json(args.report) if args.report else None, datetime.now(KST))
+        if mail:
+            send(*mail)
+        else:
+            print("이상 없음")
+        return
+
+    problems = check_stale()
     if not problems:
         print("이상 없음")
         return

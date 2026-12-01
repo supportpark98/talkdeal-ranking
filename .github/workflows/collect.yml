@@ -54,3 +54,15 @@ jobs:
           MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
         run: python scripts/check_health.py collect --report run_report.json --log collect.log --outcome "${{ steps.collect.outcome }}"
+      # 오류 알림 뒤 '복구 대기' 상태(data/alert_state.json)를 저장해 다음 실행이 복구 여부 메일을 보내게 한다
+      - name: 알림 상태 저장
+        if: always()
+        run: |
+          [ -f data/alert_state.json ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/alert_state.json
+          git diff --cached --quiet && exit 0
+          git commit -m "chore: 수집 알림 상태 갱신"
+          git pull --rebase origin main
+          git push origin HEAD:main

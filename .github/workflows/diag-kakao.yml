@@ -1,23 +1,30 @@
-name: 카카오 연결 진단 (임시)
+name: 놓친 23시 수집 지금 받기 (임시)
 on:
   push:
     branches: [claude/project-thread-h3haub]
+permissions:
+  contents: write
+concurrency:
+  group: collect
+  cancel-in-progress: false
 jobs:
-  diag:
+  catchup:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # 정해진 수집 시각이 아니어도 지금 받아서 저장 (대시보드에서는 12/14 23시 칸에 들어감)
+      - run: python scripts/collect.py --size 100 --out data --report run_report.json
       - run: |
-          echo "runner IP: $(curl -s -m 10 https://api.ipify.org)"
-          for h in store.kakao.com www.kakao.com m.kakao.com shoppinghow.kakao.com; do
-            echo "== $h"; getent hosts $h
-            curl -s -o /dev/null -m 20 -w "code=%{http_code} connect=%{time_connect} total=%{time_total} ip=%{remote_ip}\n" "https://$h/" || echo "curl exit $?"
-          done
-          echo "== API"
-          curl -s -m 30 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36" \
-            -H "Referer: https://store.kakao.com/home/best?tab=contProduct" \
-            -w "\ncode=%{http_code} total=%{time_total}\n" \
-            "https://store.kakao.com/a/f-s/ranking/product-sale-ranking?page=0&rankingTabType=contProduct&categoryType=ALL&periodType=DAILY&size=3&displayPlaceType=RANKING_TAB" | tail -c 400 || echo "curl exit $?"
-          echo "== IPv4 vs IPv6"
-          curl -4 -s -o /dev/null -m 20 -w "v4 code=%{http_code} t=%{time_total}\n" https://store.kakao.com/ || echo "v4 fail $?"
-          curl -6 -s -o /dev/null -m 20 -w "v6 code=%{http_code} t=%{time_total}\n" https://store.kakao.com/ || echo "v6 fail $?"
-          echo "== traceroute-ish"; timeout 30 tracepath -n store.kakao.com | tail -8 || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          git diff --cached --quiet && exit 0
+          git commit -m "data: $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M') 랭킹 수집 (23시 수집 실패분 보충)"
+          git pull --rebase origin main
+          git push origin HEAD:main

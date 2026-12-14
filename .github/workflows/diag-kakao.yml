@@ -1,0 +1,23 @@
+name: 카카오 연결 진단 (임시)
+on:
+  push:
+    branches: [claude/project-thread-h3haub]
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "runner IP: $(curl -s -m 10 https://api.ipify.org)"
+          for h in store.kakao.com www.kakao.com m.kakao.com shoppinghow.kakao.com; do
+            echo "== $h"; getent hosts $h
+            curl -s -o /dev/null -m 20 -w "code=%{http_code} connect=%{time_connect} total=%{time_total} ip=%{remote_ip}\n" "https://$h/" || echo "curl exit $?"
+          done
+          echo "== API"
+          curl -s -m 30 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36" \
+            -H "Referer: https://store.kakao.com/home/best?tab=contProduct" \
+            -w "\ncode=%{http_code} total=%{time_total}\n" \
+            "https://store.kakao.com/a/f-s/ranking/product-sale-ranking?page=0&rankingTabType=contProduct&categoryType=ALL&periodType=DAILY&size=3&displayPlaceType=RANKING_TAB" | tail -c 400 || echo "curl exit $?"
+          echo "== IPv4 vs IPv6"
+          curl -4 -s -o /dev/null -m 20 -w "v4 code=%{http_code} t=%{time_total}\n" https://store.kakao.com/ || echo "v4 fail $?"
+          curl -6 -s -o /dev/null -m 20 -w "v6 code=%{http_code} t=%{time_total}\n" https://store.kakao.com/ || echo "v6 fail $?"
+          echo "== traceroute-ish"; timeout 30 tracepath -n store.kakao.com | tail -8 || true

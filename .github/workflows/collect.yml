@@ -9,8 +9,18 @@ on:
     # 백업 수집: 한국 10:10, 17:10, 19:10, 00:10 (UTC 01:10, 08:10, 10:10, 15:10). 같은 집계가 이미 있으면 건너뜀
     # 카카오 집계가 이상하면(진행 중인 상위 딜 대거 누락) 본 수집 안에서 5·10·15분 뒤 다시 받는다
     - cron: "10 1,8,10,15 * * *"
+    # 재시도 수집: 정기·백업이 둘 다 실패해 저장을 못 했으면 30분마다 다시 받는다 (저장돼 있으면 바로 건너뜀).
+    #   9시분은 13:00까지(10:50~12:50), 18시분은 21:00까지(19:50~20:50), 23시분은 다음날 06:00까지(00:50~05:50)
+    #   (UTC 01:50~03:50, 10:50~11:50, 15:50~20:50). 시각을 바꾸면 scripts의 CATCHUP_UNTIL도 같이 고칠 것
+    - cron: "50 1,10,15 * * *"
+    - cron: "20,50 2,3,11,16,17,18,19,20 * * *"
     # 외부 cron(cron-job.org)도 같은 시각에 workflow_dispatch로 실행한다
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "정해진 수집 시각이 아니어도 지금 바로 수집해서 저장"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -36,7 +46,7 @@ jobs:
         id: collect
         shell: bash
         # 실행 기록을 collect.log에도 남겨서, 멈추면 알림 메일에 마지막 부분을 붙인다
-        run: python scripts/collect.py --size 100 --out data --skip-if-saved --report run_report.json 2>&1 | tee collect.log
+        run: python scripts/collect.py --size 100 --out data ${{ inputs.force && ' ' || '--skip-if-saved' }} --report run_report.json 2>&1 | tee collect.log
       - name: 결과 커밋
         run: |
           git config user.name "github-actions[bot]"

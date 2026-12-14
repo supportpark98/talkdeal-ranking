@@ -38,79 +38,69 @@ MISSING_RATIO = 0.1    # 핵심 값이 빈 상품이 이 비율 이상이면 이
 STALE_HOURS = 24       # 마지막 수집이 이보다 오래되면 이상
 FIELD_NAMES = {"name": "상품명이", "price": "가격이", "rank": "순위가"}
 STATE = os.path.join(DATA, "alert_state.json")   # 오류 알림 후 복구 대기 상태 (워크플로가 커밋)
-# collect.yml 예약 시각(한국 시간). 시마다 50분 정기 수집, 다음 시 10분 백업 수집
+# collect.yml 예약 시각(한국 시간). 시마다 50분 정기 수집, 다음 시 10분 백업 수집.
+# 둘 다 실패해 저장을 못 했으면 CATCHUP_UNTIL(그 날 0시 기준 시)까지 20·50분마다 재시도 수집. collect.py와 같은 값
 SLOT_HOURS = (9, 16, 18, 23)
+CATCHUP_UNTIL = {9: 13, 18: 21, 23: 30}
 
 
-def read_json(path, default=None):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
-
-
-def run_url():
-    if os.environ.get("GITHUB_RUN_ID"):
-        return (f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
-                f"{os.environ.get('GITHUB_REPOSITORY')}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
-    return None
-
-
-def usual_count(cat, exclude_t):
-    """그 카테고리의 최근 수집(이번 수집 제외) 8번의 상품 수 중앙값. 기록이 3번 미만이면 None."""
-    d = os.path.join(DATA, "monthly", cat)
-    if not os.path.isdir(d):
-        return None
-    counts = []
-    for name in sorted((n for n in os.listdir(d) if n.endswith(".json")), reverse=True):
-        snaps = (read_json(os.path.join(d, name), {}) or {}).get("snaps", [])
-        for s in reversed(snaps):
-            if s.get("t") != exclude_t:
-                counts.append(len(s.get("rows", [])))
-            if len(counts) >= 8:
-                break
-        if len(counts) >= 8:
-            break
-    return statistics.median(counts) if len(counts) >= 3 else None
+def slot_window(day, h):
+    start = day + timedelta(hours=h, minutes=40)
+    end = start + timedelta(hours=1)
+    return start, end, max(end, day + timedelta(hours=CATCHUP_UNTIL.get(h, 0)))
 
 
 def slot_of(dt):
-    """collect.py와 같은 규칙: KST 시각 -> (날짜, 슬롯 시) 또는 None. 각 슬롯은 h:40 ~ h+1:40."""
+    """collect.py와 같은 규칙: KST 시각 -> (날짜, 슬롯 시) 또는 None. 각 슬롯은 h:40 ~ 재시도 마감."""
     dt = dt.astimezone(KST)
-    for h in SLOT_HOURS:
-        start = dt.replace(hour=h, minute=40, second=0, microsecond=0)
-        if h == 23 and dt.hour == 0:
-            start -= timedelta(days=1)
-        if start <= dt < start + timedelta(hours=1):
-            return (start.strftime("%Y-%m-%d"), h)
+    for back in (0, 1):
+        day = (dt - timedelta(days=back)).replace(hour=0, minute=0, second=0, microsecond=0)
+        for h in SLOT_HOURS:
+            start, _, until = slot_window(day, h)
+            if start <= dt < until:
+                return (day.strftime("%Y-%m-%d"), h)
     return None
 
 
 def run_kind(dt):
-    """이 실행이 정기 수집인지 백업 수집인지 (슬롯 시작 후 1시간 경계를 넘으면 백업)."""
+    """이 실행이 정기 수집인지 백업 수집인지 재시도 수집인지."""
     slot = slot_of(dt)
     if not slot:
         return "수집"
-    return "백업 수집" if dt.astimezone(KST).hour != slot[1] else "정기 수집"
+    day = datetime.strptime(slot[0], "%Y-%m-%d").replace(tzinfo=KST)
+    start, end, _ = slot_window(day, slot[1])
+    dt = dt.astimezone(KST)
+    if dt >= end:
+        return "재시도 수집"
+    return "백업 수집" if dt >= start + timedelta(minutes=20) else "정기 수집"
+
+
+def attempts(base):
+    """base 날짜(0시)의 슬롯별 예약 시도 [(시각, 종류)]. collect.yml 예약과 맞춘다."""
+    out = []
+    for h in SLOT_HOURS:
+        start, end, until = slot_window(base, h)
+        out += [(start + timedelta(minutes=10), "정기 수집"), (start + timedelta(minutes=30), "백업 수집")]
+        t = end + timedelta(minutes=10)   # 재시도: 백업 다음 30분 간격 (h+1:50, h+2:20, ...)
+        while t < until:
+            out.append((t, "재시도 수집"))
+            t += timedelta(minutes=30)
+    return out
 
 
 def next_attempt(now, saved):
-    """다음 수집 시도 (시각, '정기 수집'/'백업 수집'). 이번 실행이 저장까지 했으면 같은 슬롯의 백업은
+    """다음 수집 시도 (시각, 종류). 이번 실행이 저장까지 했으면 같은 슬롯의 나머지 시도는
     '이미 저장됨'으로 건너뛰므로 다음 슬롯의 정기 수집이 다음 시도다."""
     now = now.astimezone(KST)
     cur = slot_of(now)
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    for d in range(-1, 2):   # 0시대(00:10 백업)는 전날 23시 슬롯
-        base = day + timedelta(days=d)
-        for h in SLOT_HOURS:
-            for t, kind in ((base.replace(hour=h, minute=50), "정기 수집"),
-                            (base.replace(hour=h, minute=50) + timedelta(minutes=20), "백업 수집")):
-                if t <= now:
-                    continue
-                if saved and cur and slot_of(t) == cur:
-                    continue
-                return t, kind
+    for d in range(-1, 2):   # 새벽 재시도는 전날 23시 슬롯
+        for t, kind in attempts(day + timedelta(days=d)):
+            if t <= now:
+                continue
+            if saved and cur and slot_of(t) == cur:
+                continue
+            return t, kind
     return None, None
 
 
@@ -200,8 +190,15 @@ def next_lines(now, saved):
     t, kind = next_attempt(now, saved)
     if not t:
         return []
-    return [f"다음 수집 시도: {fmt_time(t, now)} {kind} (한국 시간, 예약 실행은 몇 분 늦게 시작될 수 있음)",
-            "그 수집이 끝나면 정상 복구됐는지 결과를 메일로 한 번 더 알려드립니다."]
+    lines = [f"다음 수집 시도: {fmt_time(t, now)} {kind} (한국 시간, 예약 실행은 몇 분 늦게 시작될 수 있음)"]
+    if kind == "재시도 수집":
+        slot = slot_of(t)
+        day = datetime.strptime(slot[0], "%Y-%m-%d").replace(tzinfo=KST)
+        until = slot_window(day, slot[1])[2]
+        lines.append(f"놓친 {slot[1]}시 수집은 {fmt_time(until, now)}까지 30분마다 다시 시도합니다. "
+                     "재시도 중 실패는 메일을 따로 보내지 않고, 성공하면 복구 메일을 보냅니다.")
+        return lines
+    return lines + ["그 수집이 끝나면 정상 복구됐는지 결과를 메일로 한 번 더 알려드립니다."]
 
 
 def handle_collect(problems, report, now):
@@ -220,6 +217,10 @@ def handle_collect(problems, report, now):
         if t:
             new_state["next"] = t.isoformat(timespec="minutes")
         write_state(new_state)
+        # 재시도 수집이 실패할 때마다 메일이 가지 않게, 마지막 재시도(다음이 재시도가 아님)에서만 알린다
+        if pending and run_kind(now) == "재시도 수집" and kind == "재시도 수집":
+            print(f"재시도 수집 실패. 다음 재시도 {fmt_time(t, now)} (메일은 보내지 않음)")
+            return None
         if pending:
             since = datetime.fromisoformat(state["since"])
             title = f"{fmt_time(since, now)}에 알려드린 수집 오류 뒤 {run_kind(now)}도 실패해 아직 정상 복구되지 않았습니다."

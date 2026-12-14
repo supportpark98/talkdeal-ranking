@@ -328,18 +328,35 @@ def rebuild_index(out):
 # 정해진 수집 시각(9·16·18·23시 50분, 백업은 20분 뒤). 각 시각의 40분 ~ 다음 시 40분 사이 실행만 그 슬롯으로 저장한다.
 # GitHub 예약 실행이 몇 시간씩 늦게 도는 경우가 있어서, 창 밖에서 돈 실행은 저장하지 않는다.
 SLOT_HOURS = (9, 16, 18, 23)
+# 정기·백업 수집이 둘 다 실패했을 때 30분마다 다시 시도하는 마감 시각 (그 슬롯 날짜 0시 기준 시).
+# 대시보드의 같은 수집 시간 칸(index.html SLOTS)을 넘지 않게 잡는다. 16시는 18시 칸과 겹쳐서 재시도 없음.
+# collect.yml의 재시도 예약(시마다 20·50분)과 check_health.py의 같은 값도 함께 고칠 것.
+CATCHUP_UNTIL = {9: 13, 18: 21, 23: 30}
+
+
+def slot_window(day, h):
+    """(시작, 정기·백업 끝, 재시도 끝). day는 슬롯 날짜 0시(KST)."""
+    start = day + timedelta(hours=h, minutes=40)
+    end = start + timedelta(hours=1)
+    return start, end, max(end, day + timedelta(hours=CATCHUP_UNTIL.get(h, 0)))
 
 
 def slot_of(dt):
-    """KST 시각 -> (날짜 'YYYY-MM-DD', 슬롯 시) 또는 None. 0시대 실행은 전날 23시로 친다."""
+    """KST 시각 -> (날짜 'YYYY-MM-DD', 슬롯 시) 또는 None. 새벽 실행은 전날 23시로 친다. 재시도 구간 포함."""
     dt = dt.astimezone(KST)
-    for h in SLOT_HOURS:
-        start = dt.replace(hour=h, minute=40, second=0, microsecond=0)
-        if h == 23 and dt.hour == 0:
-            start -= timedelta(days=1)
-        if start <= dt < start + timedelta(hours=1):
-            return (start.strftime("%Y-%m-%d"), h)
+    for back in (0, 1):
+        day = (dt - timedelta(days=back)).replace(hour=0, minute=0, second=0, microsecond=0)
+        for h in SLOT_HOURS:
+            start, _, until = slot_window(day, h)
+            if start <= dt < until:
+                return (day.strftime("%Y-%m-%d"), h)
     return None
+
+
+def is_catchup(dt, slot):
+    """정기·백업 시간이 지난 뒤의 재시도 실행인지."""
+    day = datetime.strptime(slot[0], "%Y-%m-%d").replace(tzinfo=KST)
+    return dt.astimezone(KST) >= slot_window(day, slot[1])[1]
 
 
 def save_raw(out, t_iso, raw, force=False):
@@ -555,13 +572,20 @@ def main():
             return
         # 카카오가 아직 그 시각 집계를 반영하기 전이면(예: 9시 슬롯인데 집계가 8시) 저장하지 않고 다음 실행(백업)에 맡긴다
         want = slot[0].replace("-", "") + f"{slot[1]:02d}"
+        # 재시도 실행은 그 시각보다 늦은 집계도 받는다 (놓친 수집을 조금 늦은 집계로라도 채운다)
+        catchup = is_catchup(now, slot)
+        if catchup:
+            print(f"{slot[0]} {slot[1]}시 수집이 아직 저장되지 않아 다시 시도합니다 (재시도 수집)")
+
+        def agg_ok(a):
+            return a[:10] >= want if catchup else a.startswith(want)
         try:
             agg = str(fetch(targets[0]["key"], 1).get("aggregatedAt") or "")
         except Exception as e:  # noqa: BLE001
             # 집계 시각 확인 요청 하나가 실패해도 멈추지 않는다. 전체를 받아 본 뒤 받은 데이터의 집계 시각으로 확인한다
             print(f"::warning::집계 시각 확인 실패({e}). 전체를 받아 보고 확인합니다")
             agg = None
-        if agg is not None and not agg.startswith(want):
+        if agg is not None and not agg_ok(agg):
             print(f"집계 {agg}가 {slot[0]} {slot[1]}시 기준이 아니라 건너뜀")
             write_report(skipped="카카오 집계 반영 전")
             return
@@ -576,7 +600,7 @@ def main():
             sys.exit("카카오 서버에 연결하지 못해 이번 수집은 저장하지 못함 (모든 카테고리 받기 실패). "
                      "다음 예약 수집(백업 포함)에서 다시 시도합니다")
         agg = str(got.get("aggregatedAt") or "")
-        if not agg.startswith(want):
+        if not agg_ok(agg):
             print(f"집계 {agg}가 {slot[0]} {slot[1]}시 기준이 아니라 건너뜀")
             write_report(skipped="카카오 집계 반영 전")
             return

@@ -44,6 +44,39 @@ SLOT_HOURS = (9, 16, 18, 23)
 CATCHUP_UNTIL = {9: 13, 18: 21, 23: 30}
 
 
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def run_url():
+    if os.environ.get("GITHUB_RUN_ID"):
+        return (f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
+                f"{os.environ.get('GITHUB_REPOSITORY')}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+    return None
+
+
+def usual_count(cat, exclude_t):
+    """그 카테고리의 최근 수집(이번 수집 제외) 8번의 상품 수 중앙값. 기록이 3번 미만이면 None."""
+    d = os.path.join(DATA, "monthly", cat)
+    if not os.path.isdir(d):
+        return None
+    counts = []
+    for name in sorted((n for n in os.listdir(d) if n.endswith(".json")), reverse=True):
+        snaps = (read_json(os.path.join(d, name), {}) or {}).get("snaps", [])
+        for s in reversed(snaps):
+            if s.get("t") != exclude_t:
+                counts.append(len(s.get("rows", [])))
+            if len(counts) >= 8:
+                break
+        if len(counts) >= 8:
+            break
+    return statistics.median(counts) if len(counts) >= 3 else None
+
+
 def slot_window(day, h):
     start = day + timedelta(hours=h, minutes=40)
     end = start + timedelta(hours=1)

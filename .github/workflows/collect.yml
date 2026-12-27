@@ -14,6 +14,9 @@ on:
     #   (UTC 01:50~03:50, 10:50~11:50, 15:50~20:50). 시각을 바꾸면 scripts의 CATCHUP_UNTIL도 같이 고칠 것
     - cron: "50 1,10,15 * * *"
     - cron: "20,50 2,3,11,16,17,18,19,20 * * *"
+    # 16시분은 18시 칸과 겹쳐 재시도 구간이 없어서, 17:20(UTC 08:20)에 한 번만 더 시도한다
+    # (12/10처럼 카카오 집계가 늦어 16:50·17:10에 아직 15시 집계일 때 대비)
+    - cron: "20 8 * * *"
     # 외부 cron(cron-job.org)도 같은 시각에 workflow_dispatch로 실행한다
   workflow_dispatch:
     inputs:
@@ -46,7 +49,10 @@ jobs:
         id: collect
         shell: bash
         # 실행 기록을 collect.log에도 남겨서, 멈추면 알림 메일에 마지막 부분을 붙인다
-        run: python scripts/collect.py --size 100 --out data ${{ inputs.force && ' ' || '--skip-if-saved' }} --report run_report.json 2>&1 | tee collect.log
+        # 실행 서버 IP를 남겨서, 카카오 연결 실패가 특정 IP 대역에서만 나는지 나중에 확인한다
+        run: |
+          echo "실행 서버 IP: $(curl -s -m 10 https://api.ipify.org || echo 확인 실패)"
+          python scripts/collect.py --size 100 --out data ${{ inputs.force && ' ' || '--skip-if-saved' }} --report run_report.json 2>&1 | tee collect.log
       - name: 결과 커밋
         run: |
           git config user.name "github-actions[bot]"

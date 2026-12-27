@@ -577,7 +577,14 @@ def main():
         if catchup:
             print(f"{slot[0]} {slot[1]}시 수집이 아직 저장되지 않아 다시 시도합니다 (재시도 수집)")
 
+        # 그 시간의 마지막 시도(재시도 마감 20분 전 이후: 16시 17:20, 9시 12:50, 18시 20:50, 23시 05:50)인데도
+        # 카카오 집계가 아직 이전 시각이면, 비워 두지 않고 그 이전 시각 집계로 저장한다 (12/10 16시가 이렇게 빔)
+        day = datetime.strptime(slot[0], "%Y-%m-%d").replace(tzinfo=KST)
+        last_try = now >= slot_window(day, slot[1])[2] - timedelta(minutes=20)
+
         def agg_ok(a):
+            if last_try and a:
+                return True
             return a[:10] >= want if catchup else a.startswith(want)
         try:
             agg = str(fetch(targets[0]["key"], 1).get("aggregatedAt") or "")
@@ -644,7 +651,11 @@ def main():
             failed.append(c["key"])
             info["error"] = str(e)
             print(f"::warning::{c['name']} 실패: {e}")
-    write_report(saved=True, t=t_iso, anomaly=anomaly)
+    late = None
+    if args.skip_if_saved and agg and agg[:10] < want:
+        late = agg
+        print(f"::warning::{slot[1]}시 집계가 마지막 시도까지 반영되지 않아 카카오 {agg[8:10]}시 집계로 저장함")
+    write_report(saved=True, t=t_iso, anomaly=anomaly, agg_late=late)
     rebuild_index(args.out)
     save_raw(args.out, t_iso, raw, args.raw)
     if args.hourly_test:

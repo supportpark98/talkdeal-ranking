@@ -43,6 +43,8 @@ STATE = os.path.join(DATA, "alert_state.json")   # 오류 알림 후 복구 대�
 # 둘 다 실패해 저장을 못 했으면 CATCHUP_UNTIL(그 날 0시 기준 시)까지 20·50분마다 재시도 수집. collect.py와 같은 값
 SLOT_HOURS = (9, 16, 18, 23)
 CATCHUP_UNTIL = {9: 13, 18: 21, 23: 30}
+# 재시도 구간이 없는 슬롯은 백업 20분 뒤(h+1:20) 한 번 더 시도 (collect.yml의 17:20 예약)
+EXTRA_TRY = (16,)
 
 
 def read_json(path, default=None):
@@ -104,7 +106,7 @@ def run_kind(dt):
     day = datetime.strptime(slot[0], "%Y-%m-%d").replace(tzinfo=KST)
     start, end, _ = slot_window(day, slot[1])
     dt = dt.astimezone(KST)
-    if dt >= end:
+    if dt >= start + timedelta(minutes=40):   # 16시분 17:20 추가 시도, 다른 슬롯은 h+1:50부터
         return "재시도 수집"
     return "백업 수집" if dt >= start + timedelta(minutes=20) else "정기 수집"
 
@@ -119,6 +121,8 @@ def attempts(base):
         while t < until:
             out.append((t, "재시도 수집"))
             t += timedelta(minutes=30)
+        if h in EXTRA_TRY:   # 재시도 구간이 없는 16시분: 백업 뒤 한 번 더 (h+1:20, 정기·백업과 같은 슬롯 창 안)
+            out.append((start + timedelta(minutes=40), "재시도 수집"))
     return out
 
 
@@ -156,6 +160,14 @@ def check_collect(report_path, log_path, outcome):
         problems.append(f"[전체] 수집 프로그램이 {what} (결과: {outcome}).\n"
                         + (f"    마지막 실행 기록:\n" + "\n".join("      " + x for x in tail.splitlines()) if tail else ""))
     report = read_json(report_path) if report_path else None
+    if report and report.get("skipped") == "카카오 집계 반영 전":
+        # 그 시간의 마지막 시도까지 카카오 집계가 안 바뀌면 이번 시간은 비게 되므로 알린다 (12/10 16시가 이렇게 빔)
+        now = datetime.now(KST)
+        cur = slot_of(now)
+        t, _ = next_attempt(now, False)
+        if cur and (not t or slot_of(t) != cur):
+            problems.append(f"[전체] 카카오 랭킹 {cur[1]}시 집계가 마지막 수집 시도({now:%H:%M})까지 반영되지 않아 "
+                            f"{cur[0][5:].replace('-', '/')} {cur[1]}시 데이터를 저장하지 못했습니다 (카카오 쪽 집계 지연)")
     if not report or not report.get("saved"):
         return problems   # 건너뛴 실행(백업 등)이거나 저장 전에 멈춤 -> 위의 오류 검사만
     for key, c in report.get("categories", {}).items():

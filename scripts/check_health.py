@@ -168,6 +168,12 @@ def check_collect(report_path, log_path, outcome):
         if cur and (not t or slot_of(t) != cur):
             problems.append(f"[전체] 카카오 랭킹 {cur[1]}시 집계가 마지막 수집 시도({now:%H:%M})까지 반영되지 않아 "
                             f"{cur[0][5:].replace('-', '/')} {cur[1]}시 데이터를 저장하지 못했습니다 (카카오 쪽 집계 지연)")
+    if report and report.get("saved") and report.get("agg_late"):
+        a = str(report["agg_late"])
+        cur = slot_of(datetime.fromisoformat(report["t"])) if report.get("t") else None
+        if cur:
+            problems.append(f"[전체] 카카오 랭킹 {cur[1]}시 집계가 마지막 수집 시도까지 반영되지 않아, "
+                            f"{cur[0][5:].replace('-', '/')} {cur[1]}시 칸은 카카오 {a[8:10]}시 집계로 저장했습니다 (카카오 쪽 집계 지연)")
     if not report or not report.get("saved"):
         return problems   # 건너뛴 실행(백업 등)이거나 저장 전에 멈춤 -> 위의 오류 검사만
     for key, c in report.get("categories", {}).items():

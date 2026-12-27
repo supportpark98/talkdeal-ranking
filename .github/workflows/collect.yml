@@ -46,7 +46,10 @@ jobs:
         id: collect
         shell: bash
         # 실행 기록을 collect.log에도 남겨서, 멈추면 알림 메일에 마지막 부분을 붙인다
-        run: python scripts/collect.py --size 100 --out data ${{ inputs.force && ' ' || '--skip-if-saved' }} --report run_report.json 2>&1 | tee collect.log
+        # 실행 서버 IP를 남겨서, 카카오 연결 실패가 특정 IP 대역에서만 나는지 나중에 확인한다
+        run: |
+          echo "실행 서버 IP: $(curl -s -m 10 https://api.ipify.org || echo 확인 실패)"
+          python scripts/collect.py --size 100 --out data ${{ inputs.force && ' ' || '--skip-if-saved' }} --report run_report.json 2>&1 | tee collect.log
       - name: 결과 커밋
         run: |
           git config user.name "github-actions[bot]"

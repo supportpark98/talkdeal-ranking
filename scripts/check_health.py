@@ -6,6 +6,7 @@
 - 핵심 값(상품명, 가격, 순위)이 비어 있는 상품이 10% 이상
 - 마지막 수집이 24시간 넘게 없음 (매일 따로 실행하는 health.yml에서 검사)
 
+정기 수집이 카카오 연결 실패로만 멈추면 메일을 보류하고, 20분 뒤 백업 수집까지 실패할 때 알린다.
 오류 메일에는 다음 수집 시도(백업 포함) 시각을 적는다. 오류를 알린 뒤에는 data/alert_state.json에
 '복구 대기' 상태를 남기고, 다음에 실제로 수집을 시도한 실행이 끝나면 정상 복구됐는지 아닌지 메일을 한 번 더 보낸다.
 
@@ -249,7 +250,22 @@ def handle_collect(problems, report, now):
         t, kind = next_attempt(now, saved)
         if t:
             new_state["next"] = t.isoformat(timespec="minutes")
+        # 정기 수집이 카카오 연결 실패로만 멈췄고 20분 뒤 백업이 있으면 메일은 보류한다.
+        # 연결 시간초과는 대부분 백업에서 바로 풀려서, 백업까지 실패했을 때만 알린다
+        conn_only = report.get("error") == "카카오 서버 응답 없음"
+        if conn_only and kind == "백업 수집" and run_kind(now) == "정기 수집" and (not pending or state.get("quiet")):
+            new_state["quiet"] = True
+            write_state(new_state)
+            print(f"정기 수집이 카카오 연결 실패. {fmt_time(t, now)} 백업 수집 결과를 보고 알림 (지금은 메일 안 보냄)")
+            return None
         write_state(new_state)
+        if pending and state.get("quiet"):
+            # 보류했던 정기 수집 실패 + 이번 실패를 처음으로 알린다
+            since = datetime.fromisoformat(state["since"])
+            title = (f"{fmt_time(since, now)} 정기 수집에 이어 {run_kind(now)}도 실패해 "
+                     "아직 이번 시간 데이터를 저장하지 못했습니다.")
+            return (f"[톡딜 랭킹] 수집 이상: {', '.join(cats)}",
+                    compose(problems, title, now, next_lines(now, saved)))
         # 재시도 수집이 실패할 때마다 메일이 가지 않게, 마지막 재시도(다음이 재시도가 아님)에서만 알린다
         if pending and run_kind(now) == "재시도 수집" and kind == "재시도 수집":
             print(f"재시도 수집 실패. 다음 재시도 {fmt_time(t, now)} (메일은 보내지 않음)")
@@ -262,6 +278,12 @@ def handle_collect(problems, report, now):
         return (f"[톡딜 랭킹] 수집 이상: {', '.join(cats)}",
                 compose(problems, "톡딜 랭킹 수집에서 이상이 발견되었습니다.", now, next_lines(now, saved)))
 
+    if pending and attempted and state.get("quiet"):
+        # 메일을 보내지 않은 정기 수집 실패가 백업에서 풀림 -> 조용히 정리
+        write_state({"pending": False, "resolved": now.isoformat(timespec="seconds"),
+                     "lastIssue": state.get("since"), "quiet": True})
+        print(f"{run_kind(now)}에서 정상 저장 (정기 수집 실패는 메일 없이 지나감)")
+        return None
     if pending and attempted:
         since = datetime.fromisoformat(state["since"])
         write_state({"pending": False, "resolved": now.isoformat(timespec="seconds"),

@@ -253,8 +253,11 @@ def next_lines(now, saved):
     return lines + ["그 수집이 끝나면 정상 복구됐는지 결과를 메일로 한 번 더 알려드립니다."]
 
 
-def handle_collect(problems, report, now):
-    """오류 메일 + 복구 대기 상태 관리. 반환: (보낼 메일 제목, 본문) 또는 None. 상태 파일을 갱신한다."""
+def handle_collect(problems, report, now, started=None):
+    """오류 메일 + 복구 대기 상태 관리. 반환: (보낼 메일 제목, 본문) 또는 None. 상태 파일을 갱신한다.
+    started: 이 실행이 시작된 시각. 정기·백업 구분은 시작 시각으로 한다 (시간초과로 실패하면 13분쯤 걸려
+    23:50 정기 수집이 00:03에 끝나는 식으로 백업 시간대로 넘어가, 백업 실패로 잘못 보고 메일을 보냈음)"""
+    kt = started or now
     report = report or {}
     state = read_json(STATE, {}) or {}
     pending = state.get("pending")
@@ -263,7 +266,7 @@ def handle_collect(problems, report, now):
     cats = sorted({p[1:p.index("]")] for p in problems})
 
     if problems:
-        new_state = {"pending": True, "since": (pending and state.get("since")) or now.isoformat(timespec="seconds"),
+        new_state = {"pending": True, "since": (pending and state.get("since")) or kt.isoformat(timespec="seconds"),
                      "problems": cats, "lastFail": now.isoformat(timespec="seconds")}
         t, kind = next_attempt(now, saved)
         if t:
@@ -271,7 +274,7 @@ def handle_collect(problems, report, now):
         # 정기 수집이 카카오 연결 실패로만 멈췄고 20분 뒤 백업이 있으면 메일은 보류한다.
         # 연결 시간초과는 대부분 백업에서 바로 풀려서, 백업까지 실패했을 때만 알린다
         conn_only = report.get("error") == "카카오 서버 응답 없음"
-        if conn_only and kind == "백업 수집" and run_kind(now) == "정기 수집" and (not pending or state.get("quiet")):
+        if conn_only and kind == "백업 수집" and run_kind(kt) == "정기 수집" and (not pending or state.get("quiet")):
             new_state["quiet"] = True
             write_state(new_state)
             print(f"정기 수집이 카카오 연결 실패. {fmt_time(t, now)} 백업 수집 결과를 보고 알림 (지금은 메일 안 보냄)")
@@ -280,17 +283,17 @@ def handle_collect(problems, report, now):
         if pending and state.get("quiet"):
             # 보류했던 정기 수집 실패 + 이번 실패를 처음으로 알린다
             since = datetime.fromisoformat(state["since"])
-            title = (f"{fmt_time(since, now)} 정기 수집에 이어 {run_kind(now)}도 실패해 "
+            title = (f"{fmt_time(since, now)} 정기 수집에 이어 {run_kind(kt)}도 실패해 "
                      "아직 이번 시간 데이터를 저장하지 못했습니다.")
             return (f"[톡딜 랭킹] 수집 이상: {', '.join(cats)}",
                     compose(problems, title, now, next_lines(now, saved)))
         # 재시도 수집이 실패할 때마다 메일이 가지 않게, 마지막 재시도(다음이 재시도가 아님)에서만 알린다
-        if pending and run_kind(now) == "재시도 수집" and kind == "재시도 수집":
+        if pending and run_kind(kt) == "재시도 수집" and kind == "재시도 수집":
             print(f"재시도 수집 실패. 다음 재시도 {fmt_time(t, now)} (메일은 보내지 않음)")
             return None
         if pending:
             since = datetime.fromisoformat(state["since"])
-            title = f"{fmt_time(since, now)}에 알려드린 수집 오류 뒤 {run_kind(now)}도 실패해 아직 정상 복구되지 않았습니다."
+            title = f"{fmt_time(since, now)}에 알려드린 수집 오류 뒤 {run_kind(kt)}도 실패해 아직 정상 복구되지 않았습니다."
             return (f"[톡딜 랭킹] 아직 복구 안 됨: {', '.join(cats)}",
                     compose(problems, title, now, next_lines(now, saved)))
         return (f"[톡딜 랭킹] 수집 이상: {', '.join(cats)}",
@@ -300,14 +303,14 @@ def handle_collect(problems, report, now):
         # 메일을 보내지 않은 정기 수집 실패가 백업에서 풀림 -> 조용히 정리
         write_state({"pending": False, "resolved": now.isoformat(timespec="seconds"),
                      "lastIssue": state.get("since"), "quiet": True})
-        print(f"{run_kind(now)}에서 정상 저장 (정기 수집 실패는 메일 없이 지나감)")
+        print(f"{run_kind(kt)}에서 정상 저장 (정기 수집 실패는 메일 없이 지나감)")
         return None
     if pending and attempted:
         since = datetime.fromisoformat(state["since"])
         write_state({"pending": False, "resolved": now.isoformat(timespec="seconds"),
                      "lastIssue": state.get("since")})
         n = len(report.get("categories") or {})
-        lines = [f"{fmt_time(since, now)}에 알려드린 수집 오류 뒤 {run_kind(now)}에서 정상적으로 수집·저장되었습니다.",
+        lines = [f"{fmt_time(since, now)}에 알려드린 수집 오류 뒤 {run_kind(kt)}에서 정상적으로 수집·저장되었습니다.",
                  f"확인 시각: {now:%Y-%m-%d %H:%M} (한국 시간)", "",
                  f"- 이전 문제: {', '.join(state.get('problems') or []) or '알 수 없음'}",
                  f"- 이번 수집: 카테고리 {n}개 모두 정상" if n else "- 이번 수집: 정상",
@@ -331,6 +334,7 @@ def main():
     ap.add_argument("--report")
     ap.add_argument("--log")
     ap.add_argument("--outcome")
+    ap.add_argument("--started", help="수집 단계 시작 시각 (ISO 형식). 정기·백업 구분에 쓴다")
     args = ap.parse_args()
 
     if args.mode == "test":
@@ -343,11 +347,22 @@ def main():
         problems = check_collect(args.report, args.log, args.outcome)
         if problems:
             print("\n".join(problems))
-        mail = handle_collect(problems, read_json(args.report) if args.report else None, datetime.now(KST))
+        report = read_json(args.report) if args.report else None
+        started = None
+        if args.started:
+            try:
+                started = datetime.fromisoformat(args.started).astimezone(KST)
+            except ValueError:
+                pass
+        mail = handle_collect(problems, report, datetime.now(KST), started)
         if mail:
             send(*mail)
         else:
             print("이상 없음")
+        # 수집 단계는 실패해도 실행 전체를 '실패'로 두지 않는다(GitHub 실패 메일 방지, 알림은 위에서 따로 보냄).
+        # 카카오 연결 실패가 아닌 오류(코드 오류 등)는 실행을 실패로 끝내서 GitHub 메일도 가게 한다
+        if args.outcome and args.outcome not in ("success", "skipped") and (report or {}).get("error") != "카카오 서버 응답 없음":
+            sys.exit(f"수집 단계가 카카오 연결 실패가 아닌 이유로 멈춤 (결과: {args.outcome})")
         return
 
     problems = check_stale()

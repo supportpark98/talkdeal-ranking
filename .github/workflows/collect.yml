@@ -45,15 +45,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: 시작 시각
+        id: start
+        run: echo "t=$(date -Iseconds)" >> "$GITHUB_OUTPUT"
       - name: 랭킹 수집
         id: collect
         shell: bash
+        # 카카오 연결 실패는 다음 단계의 알림이 따로 챙기므로 실행 전체를 '실패'로 두지 않는다 (GitHub 실패 메일 방지).
+        # 연결 실패가 아닌 오류면 알림 단계가 실행을 실패로 끝낸다
+        continue-on-error: true
         # 실행 기록을 collect.log에도 남겨서, 멈추면 알림 메일에 마지막 부분을 붙인다
         # 실행 서버 IP를 남겨서, 카카오 연결 실패가 특정 IP 대역에서만 나는지 나중에 확인한다
         run: |
           echo "실행 서버 IP: $(curl -s -m 10 https://api.ipify.org || echo 확인 실패)"
           python scripts/collect.py --size 100 --out data ${{ inputs.force && ' ' || '--skip-if-saved' }} --report run_report.json 2>&1 | tee collect.log
       - name: 결과 커밋
+        if: steps.collect.outcome == 'success'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -69,7 +76,7 @@ jobs:
           MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
           MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
-        run: python scripts/check_health.py collect --report run_report.json --log collect.log --outcome "${{ steps.collect.outcome }}"
+        run: python scripts/check_health.py collect --report run_report.json --log collect.log --outcome "${{ steps.collect.outcome }}" --started "${{ steps.start.outputs.t }}"
       # 오류 알림 뒤 '복구 대기' 상태(data/alert_state.json)를 저장해 다음 실행이 복구 여부 메일을 보내게 한다
       - name: 알림 상태 저장
         if: always()
